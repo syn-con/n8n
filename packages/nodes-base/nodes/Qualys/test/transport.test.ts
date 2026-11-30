@@ -1,6 +1,6 @@
 import type { IDataObject, IExecuteFunctions, IHttpRequestOptions } from 'n8n-workflow';
 
-import { clearTokenCache, qualysApiRequest } from '../transport';
+import { qualysApiRequest } from '../transport';
 import type { QualysApiRequestOptions, QualysCredential } from '../transport';
 
 type Sent = IHttpRequestOptions & { url: unknown };
@@ -12,19 +12,28 @@ function createContext(
 ) {
 	const requestedCredentials: string[] = [];
 	const sent: Sent[] = [];
-	const httpRequest = vi.fn(async (options: Sent) => {
-		sent.push(options);
-		const path = String(options.url);
+	const authenticated: Array<{ credentialType: string; options: Sent }> = [];
+	const apiStatus = { code: 200 };
 
-		if (path === '/auth') return { statusCode: 201, headers: {}, body: 'user-token' };
-		if (path.startsWith('/auth/')) return { statusCode: 200, headers: {}, body: 'client-token' };
-
+	const respond = (options: Sent) => {
 		const headers = options.headers as IDataObject;
 		return {
-			statusCode: 200,
+			statusCode: apiStatus.code,
 			headers: {},
 			body: headers.Accept === 'application/xml' ? '<R><A>1</A></R>' : '{"ok":true}',
 		};
+	};
+
+	const httpRequest = vi.fn(async (options: Sent) => {
+		sent.push(options);
+		if (String(options.url) === '/auth')
+			return { statusCode: 201, headers: {}, body: 'user-token' };
+		return respond(options);
+	});
+
+	const httpRequestWithAuthentication = vi.fn(async (credentialType: string, options: Sent) => {
+		authenticated.push({ credentialType, options });
+		return respond(options);
 	});
 
 	const context = {
@@ -42,13 +51,13 @@ function createContext(
 			position: [0, 0],
 			parameters: {},
 		}),
-		helpers: { httpRequest },
+		helpers: { httpRequest, httpRequestWithAuthentication },
 	} as unknown as IExecuteFunctions;
 
 	const call = async (options: QualysApiRequestOptions) =>
 		await qualysApiRequest.call(context, options);
 
-	return { sent, call, requestedCredentials };
+	return { sent, authenticated, apiStatus, call, requestedCredentials };
 }
 
 // The `qualysApi` credential has no platform; the node supplies it.
@@ -66,8 +75,6 @@ const clientCredentials: QualysCredential = {
 };
 
 describe('qualysApiRequest', () => {
-	beforeEach(() => clearTokenCache());
-
 	it('should use HTTP Basic on the platform API for username and password', async () => {
 		const { sent, call, requestedCredentials } = createContext(userCredentials, 'basicAuth', {
 			pod: 'eu1',
@@ -96,15 +103,44 @@ describe('qualysApiRequest', () => {
 		expect(sent[1].headers).toMatchObject({ Authorization: 'Bearer user-token' });
 	});
 
-	it('should request a client token for an API client on every API', async () => {
-		const { sent, call, requestedCredentials } = createContext(clientCredentials, 'apiClient');
+	it('should reuse the gateway token within one node run', async () => {
+		const { sent, call } = createContext(userCredentials, 'basicAuth');
+
+		await call({ plane: 'ot', endpoint: '/ot/1.0/host/list' });
+		await call({ plane: 'ot', endpoint: '/ot/1.0/host/list' });
+
+		expect(sent.map((options) => String(options.url))).toEqual([
+			'/auth',
+			'/ot/1.0/host/list',
+			'/ot/1.0/host/list',
+		]);
+	});
+
+	it('should let the API client credential authenticate the request', async () => {
+		const { sent, authenticated, call, requestedCredentials } = createContext(
+			clientCredentials,
+			'apiClient',
+		);
 
 		await call({ plane: 'fo', endpoint: '/api/5.0/fo/asset/host/', xml: true });
 
 		expect(requestedCredentials).toEqual(['qualysApiClientApi']);
-		expect(String(sent[0].url)).toBe('/auth/oidc');
-		expect(sent[0].headers).toMatchObject({ clientId: 'id', clientSecret: 'secret' });
-		expect(sent[1].headers).toMatchObject({ Authorization: 'Bearer client-token' });
+		expect(sent).toHaveLength(0);
+		expect(authenticated).toHaveLength(1);
+		expect(authenticated[0].credentialType).toBe('qualysApiClientApi');
+		expect(authenticated[0].options.baseURL).toBe('https://qualysapi.qualys.com');
+		expect(authenticated[0].options.headers).not.toHaveProperty('Authorization');
+	});
+
+	it('should resend a 401 so that n8n gets a new API client token', async () => {
+		const { authenticated, apiStatus, call } = createContext(clientCredentials, 'apiClient');
+		apiStatus.code = 401;
+
+		await expect(call({ plane: 'ot', endpoint: '/ot/1.0/host/list' })).rejects.toThrow();
+
+		expect(authenticated).toHaveLength(2);
+		expect(authenticated[0].options.ignoreHttpStatusErrors).toBe(true);
+		expect(authenticated[1].options.ignoreHttpStatusErrors).toBe(false);
 	});
 
 	it('should fail before any request when the selected method has no secret', async () => {
@@ -117,11 +153,11 @@ describe('qualysApiRequest', () => {
 	});
 
 	it('should not encode an already encoded path segment twice', async () => {
-		const { sent, call } = createContext(clientCredentials, 'apiClient');
+		const { authenticated, call } = createContext(clientCredentials, 'apiClient');
 
 		await call({ plane: 'csam', endpoint: '/rest/2.0/am/asset/component/a%2Fb', method: 'POST' });
 
-		expect(String(sent[1].url)).toBe('/rest/2.0/am/asset/component/a%2Fb');
+		expect(String(authenticated[0].options.url)).toBe('/rest/2.0/am/asset/component/a%2Fb');
 	});
 
 	it('should follow a paging link only to the configured host', async () => {

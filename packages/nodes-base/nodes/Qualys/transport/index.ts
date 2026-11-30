@@ -12,8 +12,7 @@ import {
 
 import {
 	describeMissingAuth,
-	getToken,
-	invalidateToken,
+	getUserToken,
 	isConfigured,
 	selectAuthMode,
 	type AuthMode,
@@ -39,14 +38,7 @@ import {
 import { extractXmlErrorMessage, parseQualysXml } from './xml';
 
 export { buildBaseUrl, derivePlatformUrl, resolveHosts, POD_HOSTS } from './hosts';
-export {
-	clearTokenCache,
-	describeMissingAuth,
-	isConfigured,
-	readJwtClaims,
-	readJwtExpiry,
-	selectAuthMode,
-} from './auth';
+export { describeMissingAuth, isConfigured, selectAuthMode } from './auth';
 export { findNextBatchUrl, parseQualysXml, pluck } from './xml';
 export {
 	REDACTED,
@@ -162,7 +154,7 @@ export async function qualysApiRequest(
 	try {
 		let response = await send.call(this, attempt);
 
-		// A cached token can be revoked server-side before it expires; retry once.
+		// A stored token can expire or be revoked; retry once with a new one.
 		// HTTP Basic has no token, so a 401 there is final.
 		if (response.statusCode === 401 && mode !== 'basic') {
 			response = await send.call(this, { ...attempt, forceRefresh: true });
@@ -287,7 +279,8 @@ function serializeBody(
 	return JSON.stringify(body);
 }
 
-async function applyAuth(
+/** Username and password only. The API client credential authenticates itself. */
+async function applyUserAuth(
 	this: QualysRequestContext,
 	headers: IDataObject,
 	attempt: Attempt,
@@ -301,15 +294,10 @@ async function applyAuth(
 		return;
 	}
 
-	if (forceRefresh) {
-		invalidateToken(credentials, hosts.gateway, mode);
-	}
-
-	headers.Authorization = `Bearer ${await getToken.call(
+	headers.Authorization = `Bearer ${await getUserToken.call(
 		this,
 		credentials,
 		hosts.gateway,
-		mode,
 		forceRefresh,
 	)}`;
 }
@@ -352,13 +340,24 @@ async function send(this: QualysRequestContext, attempt: Attempt): Promise<Qualy
 		requestOptions,
 	);
 
-	await applyAuth.call(this, headers, attempt);
+	let response: { statusCode?: number; body?: unknown; headers?: IDataObject };
 
-	const response = (await this.helpers.httpRequest(options)) as {
-		statusCode?: number;
-		body?: unknown;
-		headers?: IDataObject;
-	};
+	if (attempt.mode === 'client') {
+		// n8n gets the token, stores it in the credential and adds it. It gets a
+		// new token only when the request fails with 401, so the retry lets the
+		// status code throw.
+		const authenticated: WithRequestTarget<IHttpRequestOptions> = attempt.forceRefresh
+			? { ...options, ignoreHttpStatusErrors: false }
+			: options;
+		response = (await this.helpers.httpRequestWithAuthentication.call(
+			this,
+			API_CLIENT_CREDENTIAL,
+			authenticated,
+		)) as typeof response;
+	} else {
+		await applyUserAuth.call(this, headers, attempt);
+		response = (await this.helpers.httpRequest(options)) as typeof response;
+	}
 
 	return {
 		statusCode: response.statusCode ?? 0,

@@ -1,24 +1,21 @@
-import { createHash } from 'node:crypto';
+import { requestPath, type IHttpRequestOptions, type WithRequestTarget } from 'n8n-workflow';
 
-import {
-	requestPath,
-	type IDataObject,
-	type IHttpRequestOptions,
-	type WithRequestTarget,
-} from 'n8n-workflow';
-
+import { describeTokenFailure, extractToken } from './token';
 import type { QualysCredential, QualysPlane, QualysRequestContext } from './types';
 
 /**
- * How a request authenticates, chosen by the credential's Authentication field.
+ * How a request authenticates, chosen by the node's Authentication field.
  *
  *   API                       username and password      API client
  *   ot, gateway (`/ot/*`)     `userToken`                `client`
  *   csam (`/rest/2.0/`)       `userToken`                `client` (rejected for now)
  *   fo (`qualysapi` `/api/`)  `basic`                    `client`
  *
+ * `client` is handled by the `qualysApiClientApi` credential: it gets the token
+ * and n8n stores it in the credential.
+ *
  * `userToken` and `basic` both use the username and password. The gateway does
- * not take HTTP Basic, so there they buy a token from `POST /auth`. The platform
+ * not take HTTP Basic, so there they get a token from `POST /auth`. The platform
  * API takes HTTP Basic directly.
  *
  * Asset Management answers a client token with `400 Invalid Subscription Id`.
@@ -27,13 +24,6 @@ import type { QualysCredential, QualysPlane, QualysRequestContext } from './type
  * and password method instead.
  */
 export type AuthMode = 'client' | 'userToken' | 'basic';
-
-const TOKEN_CACHE = new Map<string, { token: string; expiresAt: number }>();
-
-/** Refresh this many milliseconds before the token actually expires. */
-const EXPIRY_MARGIN_MS = 60_000;
-/** Qualys tokens live 4 hours; used when the JWT carries no readable `exp`. */
-const DEFAULT_TTL_MS = 4 * 60 * 60 * 1000;
 
 /** `authType` is set from the node's Authentication field when the credential is loaded. */
 export function usesApiClient(credentials: QualysCredential): boolean {
@@ -46,10 +36,6 @@ export function hasClient(credentials: QualysCredential): boolean {
 
 export function hasUser(credentials: QualysCredential): boolean {
 	return Boolean(credentials.username?.trim() && credentials.password);
-}
-
-export function clientGrant(credentials: QualysCredential): 'oidc' | 'oauth' {
-	return credentials.clientGrant === 'oauth' ? 'oauth' : 'oidc';
 }
 
 /** Whether the credential has the fields the selected method needs. */
@@ -71,210 +57,82 @@ export function describeMissingAuth(credentials: QualysCredential): string {
 		: 'The Qualys credential has no username or password.';
 }
 
-function cacheKey(baseUrl: string, mode: AuthMode, credentials: QualysCredential): string {
-	const identity = mode === 'client' ? credentials.clientId : credentials.username;
-	const secret = mode === 'client' ? credentials.clientSecret : credentials.password;
-
-	// Rotating a secret while keeping the same ID must not keep serving the token
-	// minted from the old one, so the secret is fingerprinted into the key.
-	return `${baseUrl}|${mode}|${identity ?? ''}|${fingerprint(secret ?? '')}`;
-}
-
 /**
- * Distinguishes one secret from another in the cache key without holding the
- * secret itself.
+ * Gateway tokens for the username and password method, kept for one node run.
  *
- * This has to be collision resistant, not merely fast. The cache is module
- * scoped, so every credential in the n8n process shares it, and the rest of the
- * key is guessable - host, mode and client ID. A 32-bit non-cryptographic hash
- * would let someone who knows another tenant's client ID craft a secret that
- * collides with theirs and be served their cached token.
+ * The `qualysApi` credential has no host field and n8n does not change it, so
+ * it cannot get and store a gateway token itself. The token is kept only as
+ * long as the node's execution context exists: a WeakMap entry goes away with
+ * the context, so nothing is shared between runs, workflows or n8n instances.
  */
-function fingerprint(value: string): string {
-	return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-/** Read `exp` out of a JWT without verifying it; the server is the authority. */
-export function readJwtExpiry(token: string): number | undefined {
-	const segments = token.split('.');
-	if (segments.length < 2) {
-		return undefined;
-	}
-
-	try {
-		const payload = Buffer.from(
-			segments[1].replace(/-/g, '+').replace(/_/g, '/'),
-			'base64',
-		).toString('utf8');
-		const { exp } = JSON.parse(payload) as IDataObject;
-		return typeof exp === 'number' ? exp * 1000 : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-export function readJwtClaims(token: string): IDataObject {
-	const segments = token.split('.');
-	if (segments.length < 2) {
-		return {};
-	}
-
-	try {
-		const payload = Buffer.from(
-			segments[1].replace(/-/g, '+').replace(/_/g, '/'),
-			'base64',
-		).toString('utf8');
-		return JSON.parse(payload) as IDataObject;
-	} catch {
-		return {};
-	}
-}
-
-function extractToken(body: unknown): string {
-	if (typeof body === 'string') {
-		return body.trim();
-	}
-
-	if (body && typeof body === 'object') {
-		const data = body as IDataObject;
-		for (const candidate of [
-			data.access_token,
-			data.accessToken,
-			data.token,
-			data.id_token,
-			data.idToken,
-			data.jwt,
-		]) {
-			if (typeof candidate === 'string' && candidate.trim()) {
-				return candidate.trim();
-			}
-		}
-	}
-
-	return '';
-}
-
-/** Shared by both token endpoints; neither should throw on a rejection. */
-const TOKEN_REQUEST_DEFAULTS = {
-	method: 'POST',
-	json: false,
-	returnFullResponse: true,
-	ignoreHttpStatusErrors: true,
-} as const;
+const RUN_TOKENS = new WeakMap<QualysRequestContext, Map<string, string>>();
 
 function tokenRequest(
 	credentials: QualysCredential,
 	gatewayUrl: string,
-	mode: AuthMode,
 ): WithRequestTarget<IHttpRequestOptions> {
-	if (mode === 'userToken') {
-		return {
-			...TOKEN_REQUEST_DEFAULTS,
-			baseURL: gatewayUrl,
-			url: requestPath`/auth`,
-			headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-			body: new URLSearchParams({
-				username: (credentials.username ?? '').trim(),
-				password: credentials.password ?? '',
-				token: 'true',
-			}).toString(),
-		};
-	}
-
 	return {
-		...TOKEN_REQUEST_DEFAULTS,
+		method: 'POST',
 		baseURL: gatewayUrl,
-		url: requestPath`/auth/${clientGrant(credentials)}`,
-		headers: {
-			clientId: (credentials.clientId ?? '').trim(),
-			clientSecret: (credentials.clientSecret ?? '').trim(),
-			'Content-Type': 'application/x-www-form-urlencoded',
-		},
-		body: '',
+		url: requestPath`/auth`,
+		headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+		body: new URLSearchParams({
+			username: (credentials.username ?? '').trim(),
+			password: credentials.password ?? '',
+			token: 'true',
+		}).toString(),
+		json: false,
+		returnFullResponse: true,
+		ignoreHttpStatusErrors: true,
 	};
 }
 
-/** Whatever the endpoint said about the rejection, in one line. */
-function describeTokenFailure(body: unknown, statusCode: number): string {
-	if (typeof body === 'string' && body.trim()) {
-		return body.trim();
-	}
-
-	if (body && typeof body === 'object') {
-		const message = String((body as IDataObject).message ?? '');
-		if (message) {
-			return message;
-		}
-	}
-
-	return `HTTP ${statusCode}`;
-}
-
-async function mintToken(
+async function requestUserToken(
 	this: QualysRequestContext,
 	credentials: QualysCredential,
 	gatewayUrl: string,
-	mode: AuthMode,
 ): Promise<string> {
-	const request: WithRequestTarget<IHttpRequestOptions> = tokenRequest(
-		credentials,
-		gatewayUrl,
-		mode,
-	);
+	const request: WithRequestTarget<IHttpRequestOptions> = tokenRequest(credentials, gatewayUrl);
 	const response = (await this.helpers.httpRequest(request)) as {
 		statusCode?: number;
 		body?: unknown;
 	};
 
-	// POST /auth answers 201, POST /auth/oidc answers 200.
+	// POST /auth answers 201.
 	const statusCode = response.statusCode ?? 0;
 	if (statusCode < 200 || statusCode > 299) {
 		throw new Error(
-			`Qualys authentication failed (${mode}): ${describeTokenFailure(response.body, statusCode)}`,
+			`Qualys authentication failed (userToken): ${describeTokenFailure(response.body, statusCode)}`,
 		);
 	}
 
 	const token = extractToken(response.body);
 	if (!token) {
-		throw new Error(`Qualys authentication (${mode}) returned no token`);
+		throw new Error('Qualys authentication (userToken) returned no token');
 	}
 
 	return token;
 }
 
-export async function getToken(
+/** A gateway token for the username and password method, reused within one node run. */
+export async function getUserToken(
 	this: QualysRequestContext,
 	credentials: QualysCredential,
 	gatewayUrl: string,
-	mode: AuthMode,
 	forceRefresh = false,
 ): Promise<string> {
-	const key = cacheKey(gatewayUrl, mode, credentials);
-	const cached = TOKEN_CACHE.get(key);
-	const now = Date.now();
-
-	if (!forceRefresh && cached && cached.expiresAt > now + EXPIRY_MARGIN_MS) {
-		return cached.token;
+	let tokens = RUN_TOKENS.get(this);
+	if (!tokens) {
+		tokens = new Map();
+		RUN_TOKENS.set(this, tokens);
 	}
 
-	const token = await mintToken.call(this, credentials, gatewayUrl, mode);
-	TOKEN_CACHE.set(key, {
-		token,
-		expiresAt: readJwtExpiry(token) ?? now + DEFAULT_TTL_MS,
-	});
+	const cached = tokens.get(gatewayUrl);
+	if (cached && !forceRefresh) {
+		return cached;
+	}
 
+	const token = await requestUserToken.call(this, credentials, gatewayUrl);
+	tokens.set(gatewayUrl, token);
 	return token;
-}
-
-export function invalidateToken(
-	credentials: QualysCredential,
-	gatewayUrl: string,
-	mode: AuthMode,
-): void {
-	TOKEN_CACHE.delete(cacheKey(gatewayUrl, mode, credentials));
-}
-
-/** Exposed for tests; the cache is module scoped so it survives executions. */
-export function clearTokenCache(): void {
-	TOKEN_CACHE.clear();
 }
